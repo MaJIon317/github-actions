@@ -23,7 +23,7 @@ inputs:
     description: Telegram bot token (pass from a secret)
     default: ''
   state:
-    description: JSON state from the previous step/job output
+    description: Opaque state from the previous step/job output (legacy JSON input is accepted)
     default: '{}'
   events:
     description: JSON array of task/environment events or actual environment step results
@@ -48,10 +48,10 @@ outputs:
     description: Ref selected by uses; the full commit SHA when the caller pins a SHA
     value: ${{ steps.runtime.outputs.action-ref }}
   state:
-    description: Scoped pipeline state and message IDs; pass through job outputs
+    description: Packed non-secret pipeline state and message IDs; pass unchanged through job outputs
     value: ${{ steps.notify.outputs.state }}
   messages:
-    description: Scoped recipient hash to message ID map
+    description: Packed scoped recipient hash to message ID map
     value: ${{ steps.notify.outputs.messages }}
   delivered:
     description: Whether Telegram delivery succeeded

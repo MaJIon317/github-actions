@@ -226,8 +226,10 @@ class ActionTest(unittest.TestCase):
             data = output.read_text()
             self.assertNotIn('test-chat', data)
             self.assertNotIn('secret-token', data)
-            parsed = json.loads([line[6:] for line in data.splitlines() if line.startswith('state=')][-1])
+            parsed = state.decode_output([line[6:] for line in data.splitlines() if line.startswith('state=')][-1])
             self.assertEqual(list(parsed['messages'].values()), [7])
+            self.assertNotIn('secret-token', json.dumps(parsed))
+            self.assertNotIn('test-chat', json.dumps(parsed))
 
     def test_invalid_config_error_does_not_leak_input(self):
         with patch.dict(cli.os.environ, {'NOTIFY_CONFIG': 'secret-malformed-value'}), contextlib.redirect_stdout(io.StringIO()) as log:
@@ -293,6 +295,40 @@ class UniversalEventsTest(unittest.TestCase):
                                         {'environment': 'alpha', 'result': 'failure'}])
         state.finish(self.value, 'success')
         self.assertEqual(engine.statuses(self.config, self.value, ['alpha'])['alpha'], 'failed')
+
+
+class OutputTransportTest(unittest.TestCase):
+    def test_roundtrip_and_legacy_json(self):
+        value = {'scope': state.identity(CONTEXT), 'plan': {'project': 'Example'},
+                 'messages': {'opaque-hash': 701}, 'tasks': {'tests': {'status': 'success'}}}
+        packed = state.encode_output(value)
+        self.assertTrue(packed.startswith('ntf1_'))
+        self.assertEqual(state.decode_output(packed), value)
+        self.assertEqual(state.decode_output(json.dumps(value)), value)
+        self.assertEqual(state.decode_output(''), {})
+
+    def test_public_metadata_does_not_match_masked_json_delimiters(self):
+        # A multiline JSON secret can register a standalone closing brace as a mask.
+        value = state.new_state(simulation.default_config('Example', ['preview']), CONTEXT)
+        value['messages'] = {'opaque-recipient-hash': 701}
+        self.assertIn('}', json.dumps(value))
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'outputs'
+            state.write_output('state', value, str(output))
+            raw = output.read_text().split('=', 1)[1].strip()
+        for delimiter in '{}[]':
+            self.assertNotIn(delimiter, raw)
+        self.assertEqual(state.decode_output(raw), value)
+        self.assertNotIn('token', value)
+        self.assertNotIn('targets', value)
+
+    def test_invalid_or_oversized_state_is_rejected(self):
+        import base64
+        import zlib
+        huge = 'ntf1_' + base64.urlsafe_b64encode(zlib.compress(b' ' * (2 * 1024 * 1024 + 1))).decode()
+        for value in ('ntf1_bad!', 'ntf1_', huge):
+            with self.subTest(value=value[:30]), self.assertRaises(ValueError):
+                state.decode_output(value)
 
 
 if __name__ == '__main__':

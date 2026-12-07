@@ -22,7 +22,7 @@ def dispatch(token, targets, view, phase, ids, client=send, checkpoint=None, ale
             if updated:
                 ids[key] = message_id
                 checkpoint()
-        if not updated and (phase in ('start', 'result') or ids.get(key)):
+        if not updated:
             print(f'::warning::Telegram notification failed for recipient #{index}.')
             failed = True
         if phase == 'result' and alert and key not in alerted:

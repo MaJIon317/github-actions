@@ -19,3 +19,39 @@ jobs:
         env:
           NOTIFY_CLI: ${{ steps.runtime.outputs.cli-path }}
         run: python3 "$NOTIFY_CLI" simulate --mode dry-run --environment preview --scenario success --delay 0
+
+  state-source:
+    runs-on: ubuntu-latest
+    outputs:
+      state: ${{ steps.public-state.outputs.state }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Export non-secret state with a JSON delimiter masked
+        id: public-state
+        run: |
+          python3 - <<'PY'
+          from telegram_notify.state import write_output
+          print('::add-mask::}')
+          write_output('state', {'messages': {'test-recipient-hash': 701}, 'attempt': '1'})
+          PY
+
+  state-consumer:
+    needs: state-source
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify message ID survived GitHub Job Outputs
+        env:
+          TRANSFERRED_STATE: ${{ needs.state-source.outputs.state }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from telegram_notify.state import decode_output
+          value = decode_output(os.environ['TRANSFERRED_STATE'])
+          assert value['messages']['test-recipient-hash'] == 701
+          assert value['attempt'] == '1'
+          PY

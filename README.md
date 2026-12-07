@@ -131,10 +131,15 @@ new environment/stage plan midway through a run.
 Inputs: `operation` (`prepare`, `start`, `ensure`, `update`, `checkpoint`, `final`), `config`
 or `config-file`, `environments`, `disabled-environments`, `targets`, `token`,
 `state`, `events`, optional `checkpoint-file` and overall `result`. Outputs: `state`,
-`messages`, `delivered`, `cli-path`, `runtime-path`, `module-path`, `action-ref`. `state` carries tasks, opaque recipient hashes/message IDs
-and alert delivery markers. Transfer it between jobs with **Job Outputs**.
-`ensure` creates an initial message only if the current scoped state has no IDs;
-otherwise it edits. `checkpoint` applies events and exports state without Telegram
+`messages`, `delivered`, `cli-path`, `runtime-path`, `module-path`, `action-ref`.
+`state` carries tasks, opaque recipient hashes/message IDs and alert delivery markers.
+Transfer the output unchanged between jobs with **Job Outputs**.
+`start` creates the initial message. Use `update` for all intermediate stages: if
+message state is missing, it warns and never creates a replacement. A valid state
+from an older attempt of the same repository/run starts the current attempt's own
+message rather than editing the old one. `ensure` is available only for intentional
+initialization when no message exists; do not use it as progress fallback.
+`checkpoint` applies events and exports state without Telegram
 requests. All entry points use universal events; project-specific Python is unnecessary.
 
 Task events:
@@ -162,6 +167,20 @@ Use `if: always()` for the final notifier. Never let a notification-only job gat
 successful deployment: if such a job is a dependency, explicitly check actual
 build/test results with a status function rather than implicit dependency success.
 The Composite Action is fail-soft and preserves the real deployment's failure.
+
+### State transfer and GitHub secret masking
+
+The `state` and `messages` outputs are versioned opaque strings (`ntf1_...`). They
+contain compressed, encoded **non-secret metadata**, not bot tokens or raw chat IDs.
+This avoids JSON delimiters colliding with GitHub's masks: multiline JSON secrets
+can register a standalone `}` and make GitHub drop otherwise harmless JSON outputs
+with `Skip output 'state' since it may contain secret`.
+
+Pass outputs unchanged via job outputs and the `state` input. The module decodes
+them automatically; legacy JSON inputs still work. Python integrations can use
+`state.decode_output` to inspect a value. This encoding is a transport format,
+not encryption, and must never be used to pass credentials or raw application logs.
+Checkpoints within one job remain ordinary scoped JSON files.
 
 ### Synchronous stage callbacks inside a job
 
@@ -267,8 +286,8 @@ as final JSON events from the workflow's actual test/build job results.
 
 State is isolated by repository/run_id/run_attempt and plan. A new attempt starts
 fresh; replay successful reused task outcomes explicitly. For Re-run failed jobs,
-use `ensure` with the latest available state: old-attempt IDs are discarded and a
-new initial message is created. Subsequent callbacks edit only that attempt's ID.
+pass the latest available state: old-attempt IDs are discarded and a new initial
+message is created for the new attempt. Subsequent callbacks edit only that attempt's ID.
 Empty `state` with `update` does not silently send a new message. For a disabled
 environment, select it in `disabled-environments` before execution; its environment
 stages are excluded from the plan while shared stages still count.

@@ -33,10 +33,17 @@ def action(args):
     config = read_config()
     context = context_from_environment(config)
     path = os.environ.get('NOTIFY_CHECKPOINT_FILE', '')
-    previous = json.loads(os.environ.get('NOTIFY_STATE') or '{}')
+    previous = model.decode_output(os.environ.get('NOTIFY_STATE') or '{}')
     saved = model.load_checkpoint(path, context)
     if saved.get('plan') == config:
         previous = saved
+    previous_scope = previous.get('scope', {}) if isinstance(previous, dict) else {}
+    current_scope = model.identity(context)
+    new_attempt = (previous_scope.get('repository') == current_scope['repository']
+                   and previous_scope.get('run_id') == current_scope['run_id']
+                   and str(previous_scope.get('attempt', '')).isdigit()
+                   and current_scope['attempt'].isdigit()
+                   and int(previous_scope['attempt']) < int(current_scope['attempt']))
     state = model.new_state(config, context, previous)
     token = os.environ.get('NOTIFY_TOKEN', '')
     events = json.loads(os.environ.get('NOTIFY_EVENTS') or '[]')
@@ -67,7 +74,7 @@ def action(args):
         return 0
     targets = json.loads(os.environ.get('NOTIFY_TARGETS') or '{}')
     phase = {'start': 'start', 'ensure': 'start' if not state['messages'] else 'update',
-             'update': 'update', 'final': 'result'}[args.operation]
+             'update': 'start' if new_attempt else 'update', 'final': 'result'}[args.operation]
     failed = engine.notify(config, context, targets, state, phase, token, checkpoint=checkpoint)
     checkpoint()
     model.write_output('delivered', not failed)

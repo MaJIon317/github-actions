@@ -1,7 +1,10 @@
 """Scope-isolated state, explicit task events and ephemeral runner checkpoints."""
+import base64
+import binascii
 import json
 import os
 import re
+import zlib
 
 TASK_STATUSES = {'pending', 'running', 'success', 'failure', 'cancelled', 'skipped'}
 ENV_STATUSES = {'deploying', 'deployed', 'failed', 'cancelled', 'skipped'}
@@ -11,11 +14,36 @@ def identity(context):
     return {key: str(context[key]) for key in ('repository', 'run_id', 'attempt')}
 
 
+def encode_output(value):
+    """Versioned transport for non-secret metadata; JSON delimiters may be masked by GitHub."""
+    payload = json.dumps(value, separators=(',', ':'), ensure_ascii=True).encode('utf-8')
+    return 'ntf1_' + base64.urlsafe_b64encode(zlib.compress(payload)).decode('ascii').rstrip('=')
+
+
+def decode_output(value):
+    if not value:
+        return {}
+    if not value.startswith('ntf1_'):
+        return json.loads(value)  # Existing callers may still supply JSON.
+    try:
+        encoded = value[5:]
+        compressed = base64.b64decode(encoded + '=' * (-len(encoded) % 4), altchars=b'-_', validate=True)
+        decoder = zlib.decompressobj()
+        payload = decoder.decompress(compressed, 2 * 1024 * 1024)
+        if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+            raise ValueError('Invalid notification state transport')
+        return json.loads(payload.decode('utf-8'))
+    except (binascii.Error, zlib.error, UnicodeError) as error:
+        raise ValueError('Invalid notification state transport') from error
+
+
 def write_output(name, value, path=None):
     path = path or os.environ.get('GITHUB_OUTPUT')
     if path:
         with open(path, 'a', encoding='utf-8') as output:
-            output.write(name + '=' + json.dumps(value, separators=(',', ':'), ensure_ascii=True) + '\n')
+            serialized = (encode_output(value) if name in ('state', 'messages') else
+                          json.dumps(value, separators=(',', ':'), ensure_ascii=True))
+            output.write(name + '=' + serialized + '\n')
 
 
 def load_checkpoint(path, context):
