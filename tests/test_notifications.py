@@ -235,5 +235,65 @@ class ActionTest(unittest.TestCase):
         self.assertNotIn('secret-malformed-value', log.getvalue())
 
 
+class UniversalEventsTest(unittest.TestCase):
+    def setUp(self):
+        self.config = simulation.default_config('Any Project', ['alpha', 'beta'])
+        self.value = state.new_state(self.config, CONTEXT)
+        state.apply_events(self.value, [{'stage': 'tests', 'status': 'success'},
+                                        {'stage': 'build', 'status': 'success'}])
+
+    def test_environment_result_locates_running_failed_stage(self):
+        state.apply_events(self.value, [{'stage': 'deployment', 'environment': 'alpha', 'status': 'success'},
+                                        {'stage': 'health', 'environment': 'alpha', 'status': 'running'},
+                                        {'environment': 'alpha', 'result': 'failure'},
+                                        {'environment': 'beta', 'result': 'skipped'}])
+        self.assertEqual(self.value['tasks']['deployment:alpha']['status'], 'success')
+        self.assertEqual(self.value['tasks']['health:alpha']['status'], 'failure')
+        self.assertEqual(calculate(engine.visible_tasks(self.config, self.value, ['alpha', 'beta']))[1], 50)
+
+    def test_environment_outcome_recovers_actual_outputs(self):
+        state.apply_events(self.value, [{'environment': 'alpha', 'result': 'failure',
+                                        'tasks': {'deployment': 'success', 'health': 'running'}}])
+        self.assertEqual(self.value['tasks']['health:alpha']['status'], 'failure')
+        self.assertEqual(self.value['tasks']['deployment:alpha']['status'], 'success')
+
+    def test_setup_failure_in_final_marks_first_environment_only(self):
+        state.apply_events(self.value, [{'environment': env, 'result': 'skipped'} for env in ['alpha', 'beta']])
+        state.finish(self.value, 'failure')
+        self.assertEqual(self.value['environments'], {'alpha': 'failed', 'beta': 'skipped'})
+
+    def test_final_success_can_complete_custom_single_stage_plan(self):
+        config = {'project': 'Website', 'environments': {'preview': 'Preview'},
+                  'stages': [{'id': 'publish', 'label': 'Publish', 'scope': 'environment'}]}
+        value = state.new_state(config, CONTEXT)
+        state.apply_events(value, [{'stage': 'publish', 'environment': 'preview', 'status': 'success'}])
+        state.finish(value, '')
+        self.assertEqual(engine.statuses(config, value, ['preview'])['preview'], 'deployed')
+
+    def test_stage_outputs_cannot_regress_confirmed_success(self):
+        state.apply_events(self.value, [{'stage': 'deployment', 'environment': 'alpha', 'status': 'success'},
+                                        {'environment': 'alpha', 'result': 'cancelled',
+                                         'tasks': {'deployment': 'running'}}])
+        self.assertEqual(self.value['tasks']['deployment:alpha']['status'], 'success')
+
+    def test_completed_checkpoint_survives_cancelled_step_outcome(self):
+        state.apply_events(self.value, [{'environment': 'alpha', 'result': 'success'},
+                                        {'environment': 'alpha', 'result': 'cancelled'}])
+        self.assertEqual(self.value['environments']['alpha'], 'deployed')
+
+    def test_disabled_tasks_remain_excluded_after_events(self):
+        config = {**self.config, 'disabled_environments': ['beta']}
+        value = state.new_state(config, CONTEXT)
+        state.apply_events(value, [{'stage': 'deployment', 'environment': 'beta', 'status': 'skipped'}])
+        self.assertIs(value['tasks']['deployment:beta']['required'], False)
+        self.assertEqual(len(engine.visible_tasks(config, value, ['beta'])), 2)
+
+    def test_finalization_failure_not_hidden_by_all_successful_tasks(self):
+        state.apply_events(self.value, [{'environment': 'alpha', 'result': 'success'},
+                                        {'environment': 'alpha', 'result': 'failure'}])
+        state.finish(self.value, 'success')
+        self.assertEqual(engine.statuses(self.config, self.value, ['alpha'])['alpha'], 'failed')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -129,12 +129,14 @@ The example's commented deployment step must be replaced with your real command
 before use. Keep the same config across all calls in a run. Do not copy it with a
 new environment/stage plan midway through a run.
 
-Inputs: `operation` (`start`, `update`, `final`), `config`, `targets`, `token`,
-`state`, `events`. Outputs: `state`, `messages`, `delivered`. `state` carries tasks,
-opaque recipient hashes/message IDs and alert delivery markers; transfer it with
-**Job Outputs**, no external storage. `messages` and `progress` outputs plus
-`adapter-script` support migration of existing project adapters. The trusted adapter
-path is passed as one quoted argument and never evaluated as shell code.
+Inputs: `operation` (`start`, `ensure`, `update`, `checkpoint`, `final`), `config`
+or `config-file`, `environments`, `disabled-environments`, `targets`, `token`,
+`state`, `events`, optional `checkpoint-file` and overall `result`. Outputs: `state`,
+`messages`, `delivered`. `state` carries tasks, opaque recipient hashes/message IDs
+and alert delivery markers. Transfer it between jobs with **Job Outputs**.
+`ensure` creates an initial message only if the current scoped state has no IDs;
+otherwise it edits. `checkpoint` applies events and exports state without Telegram
+requests. All entry points use universal events; project-specific Python is unnecessary.
 
 Task events:
 
@@ -162,11 +164,66 @@ successful deployment: if such a job is a dependency, explicitly check actual
 build/test results with a status function rather than implicit dependency success.
 The Composite Action is fail-soft and preserves the real deployment's failure.
 
+### Synchronous stage callbacks inside a job
+
+Use the same CLI for stages completed inside a long deployment script. Initialize
+with `ensure` and a `checkpoint-file` under runner.temp before running the script.
+Pass the same config, selected environments and secrets as `NOTIFY_*` environment
+variables. The JSON checkpoint is ephemeral to one job and isolated by
+repository/run_id/run_attempt/plan; it is not external infrastructure.
+
+```bash
+# Environment: NOTIFY_CONFIG_FILE, NOTIFY_ENVIRONMENTS (JSON array),
+# NOTIFY_DISABLED_ENVIRONMENTS (JSON array), NOTIFY_CHECKPOINT_FILE,
+# NOTIFY_TOKEN, NOTIFY_TARGETS and the standard GITHUB_* run context.
+python3 cli.py notify --operation update --environment preview \
+  --stage publish --status running --environment-status deploying
+# Execute the application's own real command outside this notification library.
+python3 cli.py notify --operation update --environment preview \
+  --stage publish --status success --next-stage readiness
+python3 cli.py notify --operation update --environment preview \
+  --stage readiness --status success
+python3 cli.py notify --operation update --environment preview \
+  --environment-status deployed
+```
+
+Stage IDs are arbitrary and must exist in the configured plan. `--next-stage`
+atomically completes one stage and marks the next running. Keep the environment
+`deploying` through release finalization, then explicitly report `deployed`.
+Protect CLI invocations with `|| ...` inside a script using `set -e` so delivery
+errors cannot change application behavior. The Composite Action is already fail-soft.
+State is saved before API calls, so transport failure does not lose completed work.
+
+An always-run `checkpoint` action can reconcile the actual outcome of a whole
+environment step, including observed stage outputs if a callback did not run:
+
+```json
+[
+  {"environment":"preview","result":"failure",
+   "tasks":{"publish":"success","readiness":"running"}}
+]
+```
+
+An environment `result` must be success/failure/cancelled/skipped. Use this event
+only when the real step covers all configured environment-scoped stages: success
+confirms those stages, failure marks its currently running/first unfinished stage,
+and skipped/cancelled retain confirmed successes. Optional `tasks` values use the
+same task status enum; empty values from unavailable outputs are ignored. A failed
+release finalization remains a failure even if all planned stages completed.
+
+Pass this step's `state` output to the next job, never the temporary file path.
+`final` also accepts an overall `result` to reconcile missing/cancelled steps or a
+setup failure before callbacks started. It never turns an unreported environment
+into successful deployment. Common task outcomes should be explicitly reported
+as final JSON events from the workflow's actual test/build job results.
+
 State is isolated by repository/run_id/run_attempt and plan. A new attempt starts
-fresh; replay successful reused task outcomes explicitly. GitHub's Re-run failed
-jobs may reuse an old successful startup job, so initialize a current-attempt
-message if necessary; never edit a previous attempt's message. An empty `state`
-with operation `update` does not silently send a new message.
+fresh; replay successful reused task outcomes explicitly. For Re-run failed jobs,
+use `ensure` with the latest available state: old-attempt IDs are discarded and a
+new initial message is created. Subsequent callbacks edit only that attempt's ID.
+Empty `state` with `update` does not silently send a new message. For a disabled
+environment, select it in `disabled-environments` before execution; its environment
+stages are excluded from the plan while shared stages still count.
 
 Telegram calls use a 10-second timeout, at most three attempts, bounded exponential
 backoff and retry_after up to 15 seconds for 429; permanent 4xx are not retried.

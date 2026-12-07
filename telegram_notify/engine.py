@@ -43,6 +43,10 @@ def current(config, state, envs, values):
             if env in (None, *envs) and task['status'] == 'failure':
                 prefix = config['environments'][env] + ' · ' if env else ''
                 return 'Stopped — ' + prefix + stage['label'] + ': ' + task.get('reason', 'Stage failed')
+        reasons = state.get('environment_reasons', {})
+        for env in envs:
+            if values[env] == 'failed' and env in reasons:
+                return 'Stopped — ' + config['environments'][env] + ': ' + reasons[env]
         return 'Stopped — update failed'
     if 'cancelled' in values.values():
         return 'Stopped — workflow cancelled'

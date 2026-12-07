@@ -1,35 +1,73 @@
-"""CLI and Composite Action entry point. Inputs are JSON, never shell code."""
+"""Universal JSON events for Composite Actions and synchronous stage callbacks."""
 import argparse
 import json
 import os
 from . import engine, simulation, state as model
 
 
+def context_from_environment(config):
+    return dict(project=config['project'], repository=os.environ['GITHUB_REPOSITORY'],
+                run_id=os.environ['GITHUB_RUN_ID'], attempt=os.environ['GITHUB_RUN_ATTEMPT'],
+                number=os.environ['GITHUB_RUN_NUMBER'], sha=os.environ['GITHUB_SHA'],
+                url=os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] +
+                '/actions/runs/' + os.environ['GITHUB_RUN_ID'])
+
+
+def read_config():
+    path = os.environ.get('NOTIFY_CONFIG_FILE', '')
+    if path:
+        with open(path, encoding='utf-8') as source:
+            config = json.load(source)
+    else:
+        config = json.loads(os.environ['NOTIFY_CONFIG'])
+    envs = json.loads(os.environ.get('NOTIFY_ENVIRONMENTS') or '[]')
+    if envs:
+        config['environments'] = {env: config['environments'][env] for env in envs}
+    disabled = json.loads(os.environ.get('NOTIFY_DISABLED_ENVIRONMENTS') or '[]')
+    if disabled:
+        config['disabled_environments'] = [env for env in disabled if env in config['environments']]
+    return model.validate_config(config)
+
+
 def action(args):
-    config = json.loads(os.environ['NOTIFY_CONFIG'])
-    targets = json.loads(os.environ['NOTIFY_TARGETS'])
-    events = json.loads(os.environ.get('NOTIFY_EVENTS', '[]'))
-    token = os.environ.get('NOTIFY_TOKEN', '')
+    config = read_config()
+    context = context_from_environment(config)
+    path = os.environ.get('NOTIFY_CHECKPOINT_FILE', '')
     previous = json.loads(os.environ.get('NOTIFY_STATE') or '{}')
-    context = dict(project=config['project'], repository=os.environ['GITHUB_REPOSITORY'],
-                   run_id=os.environ['GITHUB_RUN_ID'], attempt=os.environ['GITHUB_RUN_ATTEMPT'],
-                   number=os.environ['GITHUB_RUN_NUMBER'], sha=os.environ['GITHUB_SHA'],
-                   url=os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] +
-                   '/actions/runs/' + os.environ['GITHUB_RUN_ID'])
+    saved = model.load_checkpoint(path, context)
+    if saved.get('plan') == config:
+        previous = saved
     state = model.new_state(config, context, previous)
-    # Reasons must be curated summaries, never raw command output. Redact the known API credential too.
+    token = os.environ.get('NOTIFY_TOKEN', '')
+    events = json.loads(os.environ.get('NOTIFY_EVENTS') or '[]')
+    if args.stage:
+        event = {'stage': args.stage, 'status': args.status}
+        if args.environment:
+            event['environment'] = args.environment
+        events.append(event)
+        if args.next_stage:
+            events.append({**event, 'stage': args.next_stage, 'status': 'running'})
+    if args.environment_status:
+        events.append({'environment': args.environment, 'status': args.environment_status})
     for event in events:
         if token and 'reason' in event:
             event['reason'] = str(event['reason']).replace(token, '[redacted]')
     model.apply_events(state, events)
+    if args.operation == 'final':
+        model.finish(state, args.result or os.environ.get('NOTIFY_RESULT', ''))
     def checkpoint():
+        model.save_checkpoint(path, context, state)
         model.write_output('state', state)
         model.write_output('messages', {**model.identity(context), 'messages': state['messages']})
     checkpoint()
+    if args.operation == 'checkpoint':
+        return 0
     if not token:
         print('::warning::Notification token missing; delivery skipped.')
         return 0
-    phase = {'start': 'start', 'update': 'update', 'final': 'result'}[args.operation]
+    targets = json.loads(os.environ.get('NOTIFY_TARGETS') or '{}')
+    phase = {'start': 'start', 'ensure': 'start' if not state['messages'] else 'update',
+             'update': 'update', 'final': 'result'}[args.operation]
     failed = engine.notify(config, context, targets, state, phase, token, checkpoint=checkpoint)
     checkpoint()
     model.write_output('delivered', not failed)
@@ -41,7 +79,13 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     simulation.parser(commands)
     notify = commands.add_parser('notify')
-    notify.add_argument('--operation', choices=('start', 'update', 'final'), default='update')
+    notify.add_argument('--operation', choices=('start', 'ensure', 'update', 'checkpoint', 'final'), default='update')
+    notify.add_argument('--stage')
+    notify.add_argument('--status', choices=sorted(model.TASK_STATUSES))
+    notify.add_argument('--environment')
+    notify.add_argument('--environment-status', choices=sorted(model.ENV_STATUSES))
+    notify.add_argument('--next-stage')
+    notify.add_argument('--result', choices=('success', 'failure', 'cancelled', 'skipped'))
     notify.set_defaults(handler=action)
     args = parser.parse_args(argv)
     try:

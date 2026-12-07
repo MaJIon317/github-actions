@@ -74,18 +74,22 @@ def new_state(config, context, previous=None):
             and previous.get('plan') == config):
         return json.loads(json.dumps(previous))
     return {'version': 1, 'scope': identity(context), 'plan': config,
-            'tasks': {key: {'status': 'pending'} for key, _, _ in tasks(config)},
-            'environments': {}, 'messages': {}, 'alerted': []}
+            'tasks': {key: {'status': 'pending', **({'required': False} if env in
+                      config.get('disabled_environments', []) else {})} for key, _, env in tasks(config)},
+            'environments': {env: 'skipped' for env in config.get('disabled_environments', [])},
+            'messages': {}, 'alerted': []}
 
 
 def apply_events(state, events):
     for event in events:
-        if 'stage' in event:
+        if 'result' in event:
+            report_environment(state, event)
+        elif 'stage' in event:
             key = event['stage'] + (':' + event['environment'] if event.get('environment') else '')
             status = event['status']
             if key not in state['tasks'] or status not in TASK_STATUSES:
                 raise ValueError('Invalid task event')
-            value = {'status': status}
+            value = {'status': status, **({'required': False} if state['tasks'][key].get('required') is False else {})}
             if event.get('reason'):
                 value['reason'] = str(event['reason']).replace('\n', ' ')[:160]
             if event.get('required') is False:
@@ -97,3 +101,69 @@ def apply_events(state, events):
                 raise ValueError('Invalid environment event')
             state['environments'][env] = status
     return state
+
+
+def report_environment(state, event):
+    """Reconcile a real step's outcome and optional observed task outputs."""
+    env, result = event['environment'], event['result']
+    if env not in state['plan']['environments'] or result not in ('success', 'failure', 'cancelled', 'skipped'):
+        raise ValueError('Invalid environment result')
+    keys = [(key, stage) for key, stage, owner in tasks(state['plan']) if owner == env]
+    for key, stage in keys:
+        observed = event.get('tasks', {}).get(stage['id'])
+        if observed in TASK_STATUSES and state['tasks'][key]['status'] != 'success':
+            apply_events(state, [{'stage': stage['id'], 'environment': env, 'status': observed}])
+    if env in state['plan'].get('disabled_environments', []):
+        state['environments'][env] = 'skipped'
+        return
+    if result == 'success':
+        for key, _ in keys:
+            state['tasks'][key]['status'] = 'success'
+        state['environments'][env] = 'deployed'
+        return
+    if result in ('skipped', 'cancelled') and state['environments'].get(env) == 'deployed':
+        return  # A completed checkpoint can survive missing cancelled-step outputs.
+    candidates = [(key, stage) for key, stage in keys if state['tasks'][key]['status'] not in ('success', 'failure')]
+    candidates.sort(key=lambda item: state['tasks'][item[0]]['status'] != 'running')
+    if result == 'failure' and candidates:
+        key, stage = candidates[0]
+        state['tasks'][key].update(status='failure', reason=event.get('reason') or stage['label'] + ' failed')
+    for key, _ in candidates:
+        if state['tasks'][key]['status'] != 'failure':
+            state['tasks'][key]['status'] = 'cancelled' if result == 'cancelled' else 'skipped'
+    state['environments'][env] = {'failure': 'failed', 'cancelled': 'cancelled', 'skipped': 'skipped'}[result]
+    if result == 'failure' and not candidates:
+        state.setdefault('environment_reasons', {})[env] = event.get('reason') or 'Release finalization failed'
+
+
+def finish(state, result):
+    """Stop unreported work without erasing any confirmed successful task."""
+    if result not in ('', 'success', 'failure', 'cancelled', 'skipped'):
+        raise ValueError('Invalid pipeline result')
+    shared_failed = any(value['status'] == 'failure' for key, value in state['tasks'].items() if ':' not in key)
+    failed = shared_failed or 'failed' in state['environments'].values() or any(
+        task['status'] == 'failure' for task in state['tasks'].values())
+    for env in state['plan']['environments']:
+        if state['environments'].get(env) == 'deployed' or env in state['plan'].get('disabled_environments', []):
+            continue
+        values = [state['tasks'][key]['status'] for key, _, owner in tasks(state['plan']) if owner == env]
+        required = [state['tasks'][key]['status'] for key, _, owner in tasks(state['plan'])
+                    if owner in (None, env) and state['tasks'][key].get('required', True)]
+        if (required and all(value == 'success' for value in required)
+                and result not in ('failure', 'cancelled')
+                and state['environments'].get(env) not in ('failed', 'cancelled', 'skipped')):
+            state['environments'][env] = 'deployed'
+            continue
+        if state['environments'].get(env) == 'failed' or 'failure' in values:
+            failed = True
+            continue
+        outcome = ('cancelled' if result == 'cancelled' else
+                   'failure' if result == 'failure' and not failed else 'skipped')
+        report_environment(state, {'environment': env, 'result': outcome})
+        if outcome == 'failure':
+            failed = True
+    if result == 'failure' and not failed:
+        enabled = [env for env in state['plan']['environments'] if env not in state['plan'].get('disabled_environments', [])]
+        if enabled:
+            report_environment(state, {'environment': enabled[-1], 'result': 'failure',
+                                      'reason': 'Pipeline finalization failed'})
