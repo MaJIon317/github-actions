@@ -10,3 +10,12 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -v
+      - name: Prepare installed Action CLI
+        id: runtime
+        uses: ./
+        with:
+          operation: prepare
+      - name: Smoke test prepared CLI without Telegram
+        env:
+          NOTIFY_CLI: ${{ steps.runtime.outputs.cli-path }}
+        run: python3 "$NOTIFY_CLI" simulate --mode dry-run --environment preview --scenario success --delay 0

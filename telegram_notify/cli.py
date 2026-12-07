@@ -2,7 +2,7 @@
 import argparse
 import json
 import os
-from . import engine, simulation, state as model
+from . import engine, runtime, simulation, state as model
 
 
 def context_from_environment(config):
@@ -78,6 +78,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Portable GitHub Actions Telegram notifications')
     commands = parser.add_subparsers(dest='command', required=True)
     simulation.parser(commands)
+    prepare = commands.add_parser('prepare-runtime', help='Prepare callbacks from the installed Action version')
+    prepare.set_defaults(handler=runtime.command)
     notify = commands.add_parser('notify')
     notify.add_argument('--operation', choices=('start', 'ensure', 'update', 'checkpoint', 'final'), default='update')
     notify.add_argument('--stage')

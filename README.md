@@ -54,8 +54,7 @@ adds exactly one separate alert.
 
 ## Composite Action
 
-Use a vendored local copy before publishing (`uses: ./.github/actions/telegram`),
-or publish this repository and use `uses: YOUR_ORG/github-actions@FULL_COMMIT_SHA`.
+Use `uses: YOUR_ORG/github-actions@FULL_COMMIT_SHA` after publishing this repository.
 Pin a full reviewed SHA. The action never checks out or executes your application.
 The workflow must explicitly report actual task outcomes after executing them.
 
@@ -94,7 +93,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: telegram
-        uses: ./.github/actions/telegram
+        uses: YOUR_ORG/github-actions@FULL_COMMIT_SHA
         with:
           operation: start
           token: ${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}
@@ -112,7 +111,7 @@ jobs:
       # Do not continue-on-error on the real deployment.
       - id: telegram
         if: always()
-        uses: ./.github/actions/telegram
+        uses: YOUR_ORG/github-actions@FULL_COMMIT_SHA
         with:
           operation: final
           token: ${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}
@@ -129,10 +128,10 @@ The example's commented deployment step must be replaced with your real command
 before use. Keep the same config across all calls in a run. Do not copy it with a
 new environment/stage plan midway through a run.
 
-Inputs: `operation` (`start`, `ensure`, `update`, `checkpoint`, `final`), `config`
+Inputs: `operation` (`prepare`, `start`, `ensure`, `update`, `checkpoint`, `final`), `config`
 or `config-file`, `environments`, `disabled-environments`, `targets`, `token`,
 `state`, `events`, optional `checkpoint-file` and overall `result`. Outputs: `state`,
-`messages`, `delivered`. `state` carries tasks, opaque recipient hashes/message IDs
+`messages`, `delivered`, `cli-path`, `runtime-path`, `module-path`, `action-ref`. `state` carries tasks, opaque recipient hashes/message IDs
 and alert delivery markers. Transfer it between jobs with **Job Outputs**.
 `ensure` creates an initial message only if the current scoped state has no IDs;
 otherwise it edits. `checkpoint` applies events and exports state without Telegram
@@ -166,24 +165,73 @@ The Composite Action is fail-soft and preserves the real deployment's failure.
 
 ### Synchronous stage callbacks inside a job
 
-Use the same CLI for stages completed inside a long deployment script. Initialize
-with `ensure` and a `checkpoint-file` under runner.temp before running the script.
-Pass the same config, selected environments and secrets as `NOTIFY_*` environment
-variables. The JSON checkpoint is ephemeral to one job and isolated by
-repository/run_id/run_attempt/plan; it is not external infrastructure.
+The Action prepares its own CLI on every invocation, before Telegram delivery.
+It copies only cli.py and the Python package from `github.action_path` into an
+isolated runner.temp directory. It never parses the consumer workflow, resolves
+branches through the network, clones repositories or copies application files.
+`action-ref` comes from `github.action_ref`: a full SHA if `uses` pins one, a ref
+name otherwise. Pin a full SHA for immutable versions.
+
+For callbacks, use the same initialization Action's `cli-path` output. No resolver,
+version manifest, second checkout, runtime artifact or helper script belongs in the
+consuming project:
+
+```yaml
+- id: notifications
+  uses: YOUR_ORG/github-actions@FULL_COMMIT_SHA
+  with:
+    operation: ensure
+    config-file: .github/telegram-notifications.json
+    token: ${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}
+    targets: ${{ secrets.TELEGRAM_DEPLOY_TARGETS }}
+    state: ${{ needs.previous.outputs.state }}
+    checkpoint-file: ${{ runner.temp }}/notification-state.json
+- name: Deploy application
+  env:
+    NOTIFY_CLI: ${{ steps.notifications.outputs.cli-path }}
+    NOTIFY_CONFIG_FILE: .github/telegram-notifications.json
+    NOTIFY_CHECKPOINT_FILE: ${{ runner.temp }}/notification-state.json
+    NOTIFY_TOKEN: ${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}
+    NOTIFY_TARGETS: ${{ secrets.TELEGRAM_DEPLOY_TARGETS }}
+  run: bash scripts/deploy.sh
+```
+
+The script owns its real deployment commands and emits universal stage events
+through the prepared CLI. Pass the same environment selection/policy when used.
+All path outputs are **same-job paths**; initialize/prepare on each runner.
+Continue transferring only `state` between jobs using Job Outputs. If an unusual
+integration must transfer runtime files, `runtime-path` is a minimal standalone
+artifact directory; a plain path from one runner is not portable to another.
+The runtime never contains tokens, recipients, checkpoints, .git, tests or .env.
+A failed Telegram request does not remove already prepared outputs.
+
+For CI/module tests without notifications or secrets:
+
+```yaml
+- id: notification-runtime
+  uses: YOUR_ORG/github-actions@FULL_COMMIT_SHA
+  with:
+    operation: prepare
+- env:
+    NOTIFY_MODULE_PATH: ${{ steps.notification-runtime.outputs.module-path }}
+  run: python3 -m unittest discover -s "$NOTIFY_MODULE_PATH/tests" -v
+```
+
+`prepare` does not read project config or Telegram credentials and makes no API
+calls. Its module-path output points to this installed Action, including tests.
 
 ```bash
 # Environment: NOTIFY_CONFIG_FILE, NOTIFY_ENVIRONMENTS (JSON array),
 # NOTIFY_DISABLED_ENVIRONMENTS (JSON array), NOTIFY_CHECKPOINT_FILE,
 # NOTIFY_TOKEN, NOTIFY_TARGETS and the standard GITHUB_* run context.
-python3 cli.py notify --operation update --environment preview \
+python3 "$NOTIFY_CLI" notify --operation update --environment preview \
   --stage publish --status running --environment-status deploying
 # Execute the application's own real command outside this notification library.
-python3 cli.py notify --operation update --environment preview \
+python3 "$NOTIFY_CLI" notify --operation update --environment preview \
   --stage publish --status success --next-stage readiness
-python3 cli.py notify --operation update --environment preview \
+python3 "$NOTIFY_CLI" notify --operation update --environment preview \
   --stage readiness --status success
-python3 cli.py notify --operation update --environment preview \
+python3 "$NOTIFY_CLI" notify --operation update --environment preview \
   --environment-status deployed
 ```
 
@@ -240,6 +288,7 @@ Required service availability monitoring belongs outside deployment notification
 - `progress.py`: successful required task counts.
 - `engine.py`, `delivery.py`: orchestration, editing and final error alerts.
 - `simulation.py`: fake task events only, using the same engine/template/transport.
+- `runtime.py`: same-version CLI preparation and paths exported by the Action.
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -258,7 +307,7 @@ git remote add origin git@github.com:YOUR_ORG/github-actions.git
 git push -u origin main
 ```
 
-Consumers can then pin the printed `git rev-parse HEAD` as an Action reference.
-The current consuming project can keep its vendored copy for deterministic use,
-or migrate to the published SHA and explicitly package the same module version
-with its deployment tools if it invokes Python callbacks on its deployment runner.
+Consumers pin the published `git rev-parse HEAD` and obtain callbacks through
+cli-path outputs.
+No runtime code, version resolver or extra repository checkout is copied into
+application repositories.

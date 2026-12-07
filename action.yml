@@ -2,7 +2,7 @@ name: Telegram pipeline notifications
 description: One editable Telegram message per run attempt and recipient, with real stage progress.
 inputs:
   operation:
-    description: 'start, ensure, update, checkpoint or final'
+    description: 'prepare (runtime only), start, ensure, update, checkpoint or final'
     default: update
   config:
     description: JSON project name, environments and scoped pipeline stages
@@ -35,6 +35,18 @@ inputs:
     description: Optional overall result for final reconciliation (success/failure/cancelled/skipped)
     default: ''
 outputs:
+  cli-path:
+    description: Absolute path to a ready-to-run CLI from this Action version (same job only)
+    value: ${{ steps.runtime.outputs.cli-path }}
+  runtime-path:
+    description: Minimal Python runtime directory, optionally transferable as an artifact
+    value: ${{ steps.runtime.outputs.runtime-path }}
+  module-path:
+    description: This installed Action directory, for module tests or local tooling
+    value: ${{ steps.runtime.outputs.module-path }}
+  action-ref:
+    description: Ref selected by uses; the full commit SHA when the caller pins a SHA
+    value: ${{ steps.runtime.outputs.action-ref }}
   state:
     description: Scoped pipeline state and message IDs; pass through job outputs
     value: ${{ steps.notify.outputs.state }}
@@ -47,7 +59,15 @@ outputs:
 runs:
   using: composite
   steps:
+    - id: runtime
+      shell: bash
+      env:
+        NOTIFY_ACTION_PATH: ${{ github.action_path }}
+        NOTIFY_ACTION_REF: ${{ github.action_ref }}
+        NOTIFY_ACTION_REPOSITORY: ${{ github.action_repository }}
+      run: python3 "$NOTIFY_ACTION_PATH/cli.py" prepare-runtime || echo '::warning::Notification runtime preparation failed.'
     - id: notify
+      if: inputs.operation != 'prepare'
       shell: bash
       env:
         NOTIFY_ACTION_PATH: ${{ github.action_path }}
