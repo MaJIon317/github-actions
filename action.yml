@@ -1,0 +1,57 @@
+name: Telegram pipeline notifications
+description: One editable Telegram message per run attempt and recipient, with real stage progress.
+inputs:
+  operation:
+    description: 'start, update, final; or a project adapter phase'
+    default: update
+  config:
+    description: JSON project name, environments and scoped pipeline stages
+    default: '{}'
+  targets:
+    description: JSON recipients by environment (pass from a secret)
+    default: '{}'
+  token:
+    description: Telegram bot token (pass from a secret)
+    default: ''
+  state:
+    description: JSON state from the previous step/job output
+    default: '{}'
+  events:
+    description: JSON array of task/environment events
+    default: '[]'
+  adapter-script:
+    description: Optional trusted project adapter script, relative to the workspace
+    default: ''
+outputs:
+  state:
+    description: Scoped pipeline state and message IDs; pass through job outputs
+    value: ${{ steps.notify.outputs.state }}
+  messages:
+    description: Scoped recipient hash to message ID map (also supports project adapters)
+    value: ${{ steps.notify.outputs.messages }}
+  progress:
+    description: Optional adapter deployment checkpoint
+    value: ${{ steps.notify.outputs.progress }}
+  delivered:
+    description: Whether Telegram delivery succeeded
+    value: ${{ steps.notify.outputs.delivered }}
+runs:
+  using: composite
+  steps:
+    - id: notify
+      shell: bash
+      env:
+        NOTIFY_ACTION_PATH: ${{ github.action_path }}
+        NOTIFY_OPERATION: ${{ inputs.operation }}
+        NOTIFY_CONFIG: ${{ inputs.config }}
+        NOTIFY_TARGETS: ${{ inputs.targets }}
+        NOTIFY_TOKEN: ${{ inputs.token }}
+        NOTIFY_STATE: ${{ inputs.state }}
+        NOTIFY_EVENTS: ${{ inputs.events }}
+        NOTIFY_ADAPTER: ${{ inputs.adapter-script }}
+      run: |
+        if [[ -n "$NOTIFY_ADAPTER" ]]; then
+          python3 "$NOTIFY_ADAPTER" "$NOTIFY_OPERATION" || echo '::warning::Notification adapter failed.'
+        else
+          python3 "$NOTIFY_ACTION_PATH/cli.py" notify --operation "$NOTIFY_OPERATION" || echo '::warning::Notification delivery failed.'
+        fi

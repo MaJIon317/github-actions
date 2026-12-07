@@ -1,0 +1,4 @@
+{
+  "simulation": true,
+  "recipient": {"chat_id": "REPLACE_WITH_TEST_CHAT_ID", "message_thread_id": 42}
+}

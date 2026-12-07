@@ -1,0 +1,10 @@
+{
+  "project": "Example",
+  "environments": {"development": "Development", "sandbox": "Sandbox", "production": "Production"},
+  "stages": [
+    {"id": "tests", "label": "Tests", "scope": "shared"},
+    {"id": "build", "label": "Build", "scope": "shared"},
+    {"id": "deployment", "label": "Deployment", "scope": "environment"},
+    {"id": "health", "label": "Health check", "scope": "environment"}
+  ]
+}
